@@ -39,6 +39,9 @@ elif vr("opts")["aw"] and vr("opts")["aw"][0] == "deinit":
     if "ttyTELNET0" in pv[0]["consoles"]:
         pv[0]["consoles"]["ttyTELNET0"].deinit()
         pv[0]["consoles"].pop("ttyTELNET0")
+    try:
         del telnet_console
+    except NameError:
+        pass
 else:
     term.write("USAGE: telnet [setup/deinit]")

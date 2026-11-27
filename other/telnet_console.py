@@ -1,141 +1,194 @@
-IAC = 255  # Interpret as Command
-DO = 253  # Do option
-DONT = 254  # Dont option
-WILL = 251  # Will option
-WONT = 252  # Wont option
-TT = 24  # Terminal Type
-ECHO = 1  # Local echo
-EON = 254  # End of negotiations
+from time import sleep
+
+IAC = 255
+DONT = 254
+DO = 253
+WONT = 252
+WILL = 251
+SB = 250
+SE = 240
+
+OPT_ECHO = 1  # RFC 857
+OPT_SGA = 3  # RFC 855
+OPT_TTYPE = 24  # RFC 1091
+
+_ST_DATA = 0
+_ST_IAC = 1
+_ST_NEG = 2
+_ST_SB = 3
+_ST_SBIAC = 4
 
 
-class telnet_console:  # The actual class you need to use
-    def __init__(self, socket, ip, maxbuf=64, backlog=2, timeout=0) -> None:
-        """
-        Socket object
-        IP to bind to (str)
-        max buffer length
-        backlog of connections
-        timeout is the time to wait for possible connections & recv
-        """
-
-        # Private
-        self._in_buf = str()  # stored internally as str
+class telnet_console:
+    def __init__(self, socket, ip, maxbuf=64, backlog=2, timeout=0, port=23) -> None:
         self._socket = socket
         self._socket.settimeout(timeout)
-        """
-        0 for non-blocking
-        We do need the connection attempts to be blocking
-        """
-        self._socket.bind((ip, 23))  # Telnet port
+        # a VM reload kills the old server without running deinit, leaving the
+        # port bound/TIME_WAIT: release it if the socket allows, then retry
+        try:
+            self._socket.setsockopt(0x0001, 0x0002, 1)  # SOL_SOCKET, SO_REUSEADDR
+        except (AttributeError, NotImplementedError, OSError):
+            pass
+        for _ in range(25):
+            try:
+                self._socket.bind((ip, port))
+                break
+            except OSError as err:
+                if err.errno != 112:
+                    raise
+                sleep(0.2)
+        else:
+            raise OSError(112)  # port still held after 5s
         self._socket.listen(backlog)
-        self._conn = None  # Connection storage
-        self._client = None  # IP of client
-        self._rx_buf = bytearray(maxbuf)  # Receive buffer, static allocation
-        self._ps_buf = bytearray()  # Parse buffer
-        self._tx_buf = bytearray()  # Send buffer
-        self._timeout = timeout
+        self._conn = None
+        self._client = None
+        self._rx_buf = bytearray(maxbuf)
+        self._ps_buf = bytearray()
+        self._tx_buf = bytearray()
         self._maxbuf = maxbuf
+        self._ps_cap = maxbuf * 8
+        self._st = _ST_DATA
+        self._pverb = 0
+        self._sb_len = 0
+        self._refused = set()
+        self._neg_reset()
+
+    def _neg_reset(self) -> None:
+        # per option: [want from us, we stated WILL, want from them, we stated DO]
+        self._neg = {
+            OPT_ECHO: [True, False, False, False],
+            OPT_SGA: [True, False, True, False],
+            OPT_TTYPE: [False, False, True, False],
+        }
+
+    # ---- wire helpers ----
+
+    def _wire(self, verb, opt) -> None:
+        self._send(bytes((IAC, verb, opt)))
+
+    def _send(self, data) -> None:
+        if self._conn is None:
+            return
+        try:
+            self._conn.send(data)
+        except OSError:
+            pass
+
+    def _on_cmd(self, verb, opt) -> None:
+        neg = self._neg.get(opt)
+        if neg is None:
+            # unknown option: one polite refusal per offer, never a reply to a reply
+            if opt in self._refused:
+                return
+            self._refused.add(opt)
+            if verb == WILL:
+                self._wire(DONT, opt)
+            elif verb == DO:
+                self._wire(WONT, opt)
+            return
+        want_us, off_us, want_them, off_them = neg
+        if verb == DO:
+            if not want_us and not off_us:
+                self._wire(WONT, opt)
+            off_us = True
+        elif verb == DONT:
+            # withdrawal of our WILL, or a refusal: never refused itself
+            off_us = False
+        elif verb == WILL:
+            if want_them and not off_them:
+                self._wire(DO, opt)
+            elif not want_them and not off_them:
+                self._wire(DONT, opt)
+            off_them = True
+        elif verb == WONT:
+            # RFC 1143: a WONT is never refused; stay silent
+            off_them = False
+        self._neg[opt] = [want_us, off_us, want_them, off_them]
+
+    # ---- parser: incremental, state survives packet boundaries ----
+
+    def _parse(self, buf, size) -> None:
+        i = 0
+        while i < size:
+            b = buf[i]
+            i += 1
+            if self._st == _ST_DATA:
+                if b == IAC:
+                    self._st = _ST_IAC
+                elif len(self._ps_buf) < self._ps_cap:
+                    self._ps_buf.append(b)
+            elif self._st == _ST_IAC:
+                if b == IAC:  # escaped literal 255
+                    self._st = _ST_DATA
+                    if len(self._ps_buf) < self._ps_cap:
+                        self._ps_buf.append(b)
+                elif b == SB:
+                    self._st = _ST_SB
+                    self._sb_len = 0
+                elif b in (WILL, WONT, DO, DONT):
+                    self._pverb = b
+                    self._st = _ST_NEG
+                else:
+                    # NOP, GA, BRK and friends carry no argument
+                    self._st = _ST_DATA
+            elif self._st == _ST_NEG:
+                self._on_cmd(self._pverb, b)
+                self._st = _ST_DATA
+            elif self._st == _ST_SB:
+                self._sb_len += 1
+                if self._sb_len > self._ps_cap // 4:
+                    self._st = _ST_DATA  # broken client: never saw IAC SE, resync
+                elif b == IAC:
+                    self._st = _ST_SBIAC
+            elif self._st == _ST_SBIAC:
+                self._sb_len += 1
+                if b == SE:
+                    self._st = _ST_DATA
+                else:
+                    self._st = _ST_SB  # escaped data byte or subneg payload
+
+    # ---- connection lifecycle ----
 
     def _connect(self) -> None:
-        failc = 0
-        if self._conn is None:
-            try:
-                self._conn, self._client = self._socket.accept()
-                self._conn.settimeout(10)
-                self._conn.setblocking(True)
-                """
-                Do not make the connection nonblocking now
-                since the negotiation may take time.
-                """
-                cont = True
-
-                while cont:
-                    ps = 0
-                    size = self._conn.recv_into(self._rx_buf, self._maxbuf)
-                    while ps < size:
-                        mb = self._rx_buf[ps]
-                        ps += 1
-                        if mb == IAC:
-                            mb = self._rx_buf[ps]
-                            ps += 1
-                            if mb == WILL:
-                                mb = self._rx_buf[ps]
-                                ps += 1
-                                if mb == TT:  # Mandatory
-                                    self._tx_buf.append(IAC)
-                                    self._tx_buf.append(WILL)
-                                    self._tx_buf.append(TT)
-                                else:
-                                    self._tx_buf.append(IAC)
-                                    self._tx_buf.append(DONT)
-                                    self._tx_buf.append(mb)
-                            elif mb == DO:
-                                mb = self._rx_buf[ps]
-                                ps += 1
-                                if mb == ECHO:  # We accept
-                                    self._tx_buf.append(IAC)
-                                    self._tx_buf.append(DO)
-                                    self._tx_buf.append(ECHO)
-                                else:
-                                    self._tx_buf.append(IAC)
-                                    self._tx_buf.append(DONT)
-                                    self._tx_buf.append(mb)
-                            elif mb == EON:
-                                """
-                                Negotiations from client done.
-                                Proceed to disable echo.
-                                """
-                                self._tx_buf.append(IAC)
-                                self._tx_buf.append(WILL)
-                                self._tx_buf.append(ECHO)
-                                ps += 1
-                            elif mb == WONT:  # Client said WONT ECHO.
-                                ps += 1
-                                cont = False  # We are finally done.
-                            else:
-                                self.disconnect()
-                                raise ConnectionError("Negotiation failed")
-                        else:  # Negotiation failed
-                            self.disconnect()
-                            raise ConnectionError("Negotiation failed")
-                        self._rt()  # Transmit
-                    del size, ps
-                del cont
-            except OSError:  # No connection took place.
-                self.disconnect()
-
-            if self._conn is not None:
-                """
-                Now make the connection non-blocking
-                since we need to fetch text asyncronously.
-                """
-                self._conn.settimeout(0)
-                self._conn.setblocking(False)
+        if self._conn is not None:
+            return
+        try:
+            conn, client = self._socket.accept()
+        except OSError:
+            return
+        conn.settimeout(10)
+        conn.setblocking(True)
+        self._conn = conn
+        self._client = client
+        self._neg_reset()
+        self._st = _ST_DATA
+        # the server leads: offer echo and SGA, ask for the terminal type
+        for verb, opt in ((WILL, OPT_ECHO), (WILL, OPT_SGA), (DO, OPT_TTYPE)):
+            self._neg[opt][1 if verb == WILL else 3] = True
+            self._wire(verb, opt)
+        conn.settimeout(0)
+        conn.setblocking(False)
 
     def _rt(self) -> None:
-        """
-        The internal transmit function.
-        Clears the tx bytearray.
-        """
         sent = 0
-        while sent != len(self._tx_buf):  # Bulk
+        while sent != len(self._tx_buf):
             try:
                 sent += self._conn.send(memoryview(self._tx_buf)[sent:])
-            except OSError:  # EAGAIN for some reason.
-                pass
             except BrokenPipeError:
                 self.disconnect()
                 break
+            except OSError:
+                sleep(0.001)
         self._tx_buf = bytearray()
 
     def disconnect(self) -> None:
-        """
-        Disconnect and clear the connection.
-        """
         if self._conn is not None:
             self._conn.close()
             self._conn = None
-        self._reset_rx_buffer()
+            self._client = None
+        # never leak a previous session's I/O into the next client
+        self._ps_buf = bytearray()
+        self._tx_buf = bytearray()
 
     @property
     def connected(self) -> bool:
@@ -144,98 +197,64 @@ class telnet_console:  # The actual class you need to use
 
     @property
     def client(self):
-        """
-        Returns a tuple with the connected client's ip and port.
-        If no connection, returns None.
-        """
         return self._client if self.connected else None
 
-    def _rr(self, block=False) -> None:
-        """
-        The internal receive function.
-        Leaves the data in the internal buffer _ps_buf.
-        """
+    def _rr(self) -> None:
         if self.connected:
-            if block:
-                self._conn.settimeout(10)
-                self._conn.setblocking(True)
             try:
-                while self.connected:  # Will get interrupted by except
+                while True:
                     size = self._conn.recv_into(self._rx_buf, self._maxbuf)
-                    if size:
-                        self._ps_buf += memoryview(self._rx_buf)[:size]
-                    del size
+                    if size == 0:  # peer closed
+                        self.disconnect()
+                        return
+                    self._parse(self._rx_buf, size)
             except OSError:
                 pass
-            except BrokenPipeError:
-                self.disconnect()
-            if block:
-                self._conn.settimeout(0)
-                self._conn.setblocking(False)
 
     @property
     def in_waiting(self) -> int:
-        """
-        Returns the len of bytes in the internal (incoming) buffer.
-        """
         if self.connected:
             self._rr()
             return len(self._ps_buf)
-        else:
-            return 0
+        return 0
 
     def out_waiting(self) -> int:
-        """
-        Returns the len of bytes in the internal (outgoing) buffer.
-        """
         return len(self._tx_buf)
 
-    def _reset_rx_buffer(self) -> None:
-        for i in range(len(self._rx_buf)):
-            self._rx_buf[i] = 0
-
     def reset_input_buffer(self) -> None:
-        for i in range(len(self._rx_buf)):
-            self._rx_buf[i] = 0
+        self._ps_buf = bytearray()
 
     def reset_output_buffer(self) -> None:
         self._tx_buf = bytearray()
 
-    def read(self, count=None):  # many types returned: Bytes, None.
-        if self.connected:
-            if count is not None:
-                while len(self._ps_buf) < count:
-                    self._rr()
-            else:
-                self._rr(block=count is None)
-                count = len(self._ps_buf)
-            res = bytes(memoryview(self._ps_buf)[:count])
-            self._ps_buf = self._ps_buf[count:]
-            return res
-        else:
+    def read(self, count=None):
+        if not self.connected:
             return None
+        if count is None:
+            self._rr()
+            count = len(self._ps_buf)
+        else:
+            while len(self._ps_buf) < count:
+                before = len(self._ps_buf)
+                self._rr()
+                if len(self._ps_buf) == before or not self.connected:
+                    break  # drained: never spin on a count that may not come
+        res = bytes(memoryview(self._ps_buf)[:count])
+        self._ps_buf = self._ps_buf[count:]
+        return res
 
     def write(self, data="") -> int:
-        lent = len(data)
-        if hasattr(self, "_tx_buf"):
-            self._tx_buf += data
-            if self.connected:
-                self._rt()
-        return lent
+        if isinstance(data, bytes):
+            data = bytes(data).replace(b"\xff", b"\xff\xff")  # IAC escaping
+        self._tx_buf += data
+        if self.connected:
+            self._rt()
+        return len(data)
 
     def deinit(self) -> None:
-        """
-        Delete the internal stuff and close any connections.
-        """
         self.disconnect()
-        del (
-            self._in_buf,
-            self._conn,
-            self._client,
-            self._socket,
-            self._timeout,
-            self._tx_buf,
-        )
-        del self._rx_buf, self._ps_buf, self._maxbuf, self
-        from time import sleep
+        try:
+            self._socket.close()  # release the listener so setup can run again
+        except OSError:
+            pass
         sleep(1.4)
